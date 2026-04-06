@@ -37,6 +37,8 @@ sudo ./scripts/install.sh
 ```
 
 For a fuller deployment and upgrade guide, see [`DEPLOY.md`](DEPLOY.md).
+For exposure reduction and operational security guidance, see
+[`HARDENING.md`](HARDENING.md).
 
 This installs:
 
