@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MIHOMO_DIR=${MIHOMO_DIR:-/opt/clash}
+MIHOMO_BINARY=${MIHOMO_BINARY:-$MIHOMO_DIR/mihomo}
+MIHOMO_PROXY=${MIHOMO_PROXY:-http://127.0.0.1:7890}
+MIHOMO_SERVICE=${MIHOMO_SERVICE:-clash.service}
+MIHOMO_RELEASE_API=${MIHOMO_RELEASE_API:-https://api.github.com/repos/MetaCubeX/mihomo/releases/latest}
+MIHOMO_RELEASE_ASSET_PATTERN=${MIHOMO_RELEASE_ASSET_PATTERN:-mihomo-linux-amd64-compatible-*.gz}
+MIHOMO_RELEASES_DIR=${MIHOMO_RELEASES_DIR:-$MIHOMO_DIR/releases}
+
+if [[ -f /etc/default/mihomo-manager ]]; then
+  # shellcheck disable=SC1091
+  source /etc/default/mihomo-manager
+fi
+
+tmpdir=$(mktemp -d)
+cleanup() {
+  rm -rf "$tmpdir"
+}
+trap cleanup EXIT
+
+curl_args=(--connect-timeout 10 --max-time 120 --retry 2 --retry-delay 2 -fsSL)
+if [[ -n "${MIHOMO_PROXY:-}" ]]; then
+  curl_args+=(--proxy "$MIHOMO_PROXY")
+fi
+
+release_json="$tmpdir/release.json"
+curl "${curl_args[@]}" "$MIHOMO_RELEASE_API" -o "$release_json"
+
+mapfile -t release_info < <(
+  python3 -c '
+import fnmatch
+import json
+import sys
+
+pattern = sys.argv[1]
+path = sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+print(data["tag_name"])
+for asset in data.get("assets", []):
+    name = asset.get("name", "")
+    if fnmatch.fnmatch(name, pattern):
+        print(asset["browser_download_url"])
+        print((asset.get("digest") or "").removeprefix("sha256:"))
+        break
+else:
+    raise SystemExit(f"no asset matched {pattern}")
+' "$MIHOMO_RELEASE_ASSET_PATTERN" "$release_json"
+)
+
+latest_tag=${release_info[0]}
+asset_url=${release_info[1]}
+asset_sha256=${release_info[2]:-}
+current_version=$("$MIHOMO_BINARY" -v 2>/dev/null | awk 'NR==1 {print $3}')
+
+if [[ "$current_version" == "$latest_tag" ]]; then
+  echo "mihomo already at $latest_tag"
+  exit 0
+fi
+
+archive="$tmpdir/mihomo.gz"
+curl "${curl_args[@]}" "$asset_url" -o "$archive"
+
+if [[ -n "$asset_sha256" ]]; then
+  echo "$asset_sha256  $archive" | sha256sum -c -
+fi
+
+candidate="$tmpdir/mihomo"
+gunzip -c "$archive" >"$candidate"
+chmod 0755 "$candidate"
+"$candidate" -v >/dev/null
+"$candidate" -t -d "$MIHOMO_DIR" -f "$MIHOMO_DIR/config.yaml" >/dev/null
+
+install -d -m 0755 "$MIHOMO_RELEASES_DIR"
+target="$MIHOMO_RELEASES_DIR/mihomo-linux-amd64-compatible-$latest_tag"
+install -m 0755 "$candidate" "$target"
+
+previous_target=""
+if [[ -L "$MIHOMO_BINARY" ]]; then
+  previous_target=$(readlink -f "$MIHOMO_BINARY")
+elif [[ -x "$MIHOMO_BINARY" ]]; then
+  previous_target=$MIHOMO_BINARY
+fi
+
+ln -sfn "$target" "$MIHOMO_BINARY"
+
+if systemctl restart "$MIHOMO_SERVICE" && systemctl is-active --quiet "$MIHOMO_SERVICE"; then
+  echo "mihomo updated to $latest_tag"
+  exit 0
+fi
+
+if [[ -n "$previous_target" ]]; then
+  ln -sfn "$previous_target" "$MIHOMO_BINARY"
+  systemctl restart "$MIHOMO_SERVICE"
+fi
+
+echo "mihomo update failed and rollback attempted" >&2
+exit 1

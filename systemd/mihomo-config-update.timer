@@ -1,0 +1,11 @@
+[Unit]
+Description=Run mihomo config update hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+Unit=mihomo-config-update.service
+
+[Install]
+WantedBy=timers.target

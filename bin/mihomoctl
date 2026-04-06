@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MIHOMO_DIR=${MIHOMO_DIR:-/opt/clash}
+MIHOMO_BINARY=${MIHOMO_BINARY:-$MIHOMO_DIR/mihomo}
+MIHOMO_CONFIG=${MIHOMO_CONFIG:-$MIHOMO_DIR/config.yaml}
+MIHOMO_SERVICE=${MIHOMO_SERVICE:-clash.service}
+MIHOMO_CONFIG_TIMER=${MIHOMO_CONFIG_TIMER:-mihomo-config-update.timer}
+MIHOMO_UPDATE_TIMER=${MIHOMO_UPDATE_TIMER:-mihomo-update.timer}
+MIHOMO_BACKUP_DIR=${MIHOMO_BACKUP_DIR:-$MIHOMO_DIR/backups/config}
+MIHOMO_RELEASES_DIR=${MIHOMO_RELEASES_DIR:-$MIHOMO_DIR/releases}
+
+if [[ -f /etc/default/mihomo-manager ]]; then
+  # shellcheck disable=SC1091
+  source /etc/default/mihomo-manager
+fi
+
+usage() {
+  cat <<'EOF'
+Usage:
+  mihomoctl status
+  mihomoctl doctor
+  mihomoctl health
+  mihomoctl version
+  mihomoctl test-config [path]
+  mihomoctl config backups
+  mihomoctl config update
+  mihomoctl config rollback [backup-file]
+  mihomoctl core versions
+  mihomoctl core update
+  mihomoctl core rollback [version-or-path]
+  mihomoctl restart
+  mihomoctl reload
+  mihomoctl logs [lines]
+  mihomoctl follow
+  mihomoctl timers
+  mihomoctl enable-auto
+  mihomoctl disable-auto
+
+Commands:
+  status         Show service, version, timers, and config hash
+  doctor         Run operational health checks
+  health         Alias of doctor
+  version        Show mihomo version
+  test-config    Validate config file, defaulting to the active config
+  config backups List available config backup files
+  config update  Download, validate, and apply config update
+  config rollback Restore previous config backup and reload service
+  core versions  List available mihomo binaries and mark the active one
+  core update    Update mihomo binary safely with rollback
+  core rollback  Switch mihomo binary to an older release and restart service
+  restart        Restart clash.service
+  reload         Reload clash.service
+  logs           Show recent journal logs, default 50 lines
+  follow         Follow clash.service logs
+  timers         Show config/core update timers
+  enable-auto    Enable and start both timers
+  disable-auto   Stop and disable both timers
+EOF
+}
+
+run_status() {
+  /usr/local/bin/mihomo-status
+}
+
+run_version() {
+  "$MIHOMO_BINARY" -v | sed -n '1,2p'
+}
+
+run_test_config() {
+  local config_path
+  config_path=${1:-$MIHOMO_CONFIG}
+  "$MIHOMO_BINARY" -t -d "$MIHOMO_DIR" -f "$config_path"
+}
+
+run_timers() {
+  systemctl list-timers --all | grep -E 'mihomo|clash' || true
+}
+
+config_value() {
+  local key=$1
+  python3 -c '
+import sys
+
+key = sys.argv[1]
+path = sys.argv[2]
+value = None
+with open(path, "r", encoding="utf-8") as f:
+    for raw_line in f:
+        line = raw_line.rstrip("\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw_line[:1] in (" ", "\t", "-"):
+            continue
+        if ":" not in line:
+            continue
+        current_key, current_value = line.split(":", 1)
+        if current_key.strip() != key:
+            continue
+        value = current_value.strip().strip("\"'\''")
+        break
+
+if value:
+    print(value)
+' "$key" "$MIHOMO_CONFIG"
+}
+
+controller_health() {
+  local controller
+  local secret
+  controller=$(config_value "external-controller")
+  secret=$(config_value "secret")
+
+  if [[ -z "$controller" ]]; then
+    echo "WARN controller not configured"
+    return 1
+  fi
+
+  if curl --connect-timeout 3 --max-time 5 -fsS \
+    -H "Authorization: Bearer $secret" \
+    "http://$controller/version" >/dev/null; then
+    echo "OK controller reachable at $controller"
+    return 0
+  fi
+
+  echo "FAIL controller unreachable at $controller"
+  return 1
+}
+
+port_health() {
+  local failures=0
+  local port
+  for port in 7890 9090 53; do
+    if ss -lntup "( sport = :$port )" | grep -q ":$port"; then
+      echo "OK port $port listening"
+    else
+      echo "FAIL port $port not listening"
+      failures=1
+    fi
+  done
+  return "$failures"
+}
+
+timer_health() {
+  local failures=0
+  local timer
+  for timer in "$MIHOMO_CONFIG_TIMER" "$MIHOMO_UPDATE_TIMER"; do
+    if systemctl is-enabled "$timer" >/dev/null 2>&1; then
+      echo "OK $timer enabled"
+    else
+      echo "FAIL $timer not enabled"
+      failures=1
+    fi
+  done
+  return "$failures"
+}
+
+run_doctor() {
+  local failures=0
+
+  if systemctl is-active --quiet "$MIHOMO_SERVICE"; then
+    echo "OK service active: $MIHOMO_SERVICE"
+  else
+    echo "FAIL service inactive: $MIHOMO_SERVICE"
+    failures=1
+  fi
+
+  if run_test_config "$MIHOMO_CONFIG" >/dev/null 2>&1; then
+    echo "OK config validates"
+  else
+    echo "FAIL config validation failed"
+    failures=1
+  fi
+
+  if port_health; then :; else failures=1; fi
+  if controller_health; then :; else failures=1; fi
+  if timer_health; then :; else failures=1; fi
+
+  echo "current version: $("$MIHOMO_BINARY" -v | awk 'NR==1 {print $3}')"
+  return "$failures"
+}
+
+list_config_backups() {
+  find "$MIHOMO_BACKUP_DIR" -maxdepth 1 -type f -name 'config.*.yaml' | sort
+}
+
+resolve_latest_config_backup() {
+  list_config_backups | tail -n 1
+}
+
+show_config_backups() {
+  local backup
+  while IFS= read -r backup; do
+    [[ -n "$backup" ]] || continue
+    stat -c '%y %n' "$backup"
+  done < <(list_config_backups)
+}
+
+config_rollback() {
+  local source_path=${1:-}
+
+  if [[ -z "$source_path" ]]; then
+    source_path=$(resolve_latest_config_backup)
+  fi
+
+  if [[ -z "$source_path" || ! -f "$source_path" ]]; then
+    echo "no config backup found" >&2
+    exit 1
+  fi
+
+  run_test_config "$source_path" >/dev/null
+
+  install -d -m 0755 "$MIHOMO_BACKUP_DIR"
+  if [[ -f "$MIHOMO_CONFIG" ]]; then
+    cp "$MIHOMO_CONFIG" "$MIHOMO_BACKUP_DIR/config.$(date +%Y%m%d-%H%M%S).rollback-source.yaml"
+  fi
+
+  install -m 0644 "$source_path" "$MIHOMO_CONFIG"
+  if systemctl reload "$MIHOMO_SERVICE"; then
+    echo "config rolled back from $source_path"
+  else
+    systemctl restart "$MIHOMO_SERVICE"
+    echo "config rolled back with restart from $source_path"
+  fi
+}
+
+list_core_candidates() {
+  {
+    find "$MIHOMO_RELEASES_DIR" -maxdepth 1 -type f -name 'mihomo-linux-amd64-compatible-v*' 2>/dev/null
+    find "$MIHOMO_DIR" -maxdepth 1 -type f -name 'mihomo-linux-amd64-compatible-v*' 2>/dev/null
+  } | sort -u
+}
+
+resolve_core_candidate() {
+  local selector=${1:-}
+
+  if [[ -n "$selector" && -f "$selector" ]]; then
+    printf '%s\n' "$selector"
+    return 0
+  fi
+
+  if [[ -n "$selector" ]]; then
+    list_core_candidates | grep -F "/mihomo-linux-amd64-compatible-$selector" | tail -n 1
+    return 0
+  fi
+
+  local current_target
+  current_target=$(readlink -f "$MIHOMO_BINARY" 2>/dev/null || true)
+  list_core_candidates | grep -Fvx "$current_target" | tail -n 1
+}
+
+show_core_versions() {
+  local current_target
+  local candidate
+  current_target=$(readlink -f "$MIHOMO_BINARY" 2>/dev/null || true)
+
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$candidate" == "$current_target" ]]; then
+      printf '* %s\n' "$candidate"
+    else
+      printf '  %s\n' "$candidate"
+    fi
+  done < <(list_core_candidates)
+}
+
+core_rollback() {
+  local selector=${1:-}
+  local candidate
+  candidate=$(resolve_core_candidate "$selector")
+
+  if [[ -z "$candidate" || ! -x "$candidate" ]]; then
+    echo "no rollback candidate found" >&2
+    exit 1
+  fi
+
+  "$candidate" -t -d "$MIHOMO_DIR" -f "$MIHOMO_CONFIG" >/dev/null
+
+  local previous_target
+  previous_target=$(readlink -f "$MIHOMO_BINARY" 2>/dev/null || true)
+  ln -sfn "$candidate" "$MIHOMO_BINARY"
+
+  if systemctl restart "$MIHOMO_SERVICE" && systemctl is-active --quiet "$MIHOMO_SERVICE"; then
+    echo "core rolled back to $candidate"
+    return 0
+  fi
+
+  if [[ -n "$previous_target" ]]; then
+    ln -sfn "$previous_target" "$MIHOMO_BINARY"
+    systemctl restart "$MIHOMO_SERVICE"
+  fi
+
+  echo "core rollback failed and previous target restored" >&2
+  exit 1
+}
+
+enable_auto() {
+  systemctl enable --now "$MIHOMO_CONFIG_TIMER" "$MIHOMO_UPDATE_TIMER"
+  run_timers
+}
+
+disable_auto() {
+  systemctl disable --now "$MIHOMO_CONFIG_TIMER" "$MIHOMO_UPDATE_TIMER"
+  run_timers
+}
+
+show_logs() {
+  local lines
+  lines=${1:-50}
+  journalctl -u "$MIHOMO_SERVICE" -n "$lines" --no-pager
+}
+
+follow_logs() {
+  exec journalctl -u "$MIHOMO_SERVICE" -f
+}
+
+restart_service() {
+  systemctl restart "$MIHOMO_SERVICE"
+  systemctl status "$MIHOMO_SERVICE" --no-pager -l | sed -n '1,12p'
+}
+
+reload_service() {
+  systemctl reload "$MIHOMO_SERVICE"
+  systemctl status "$MIHOMO_SERVICE" --no-pager -l | sed -n '1,12p'
+}
+
+main() {
+  local command=${1:-}
+
+  case "$command" in
+    status)
+      run_status
+      ;;
+    doctor|health)
+      run_doctor
+      ;;
+    version)
+      run_version
+      ;;
+    test-config)
+      shift || true
+      run_test_config "${1:-}"
+      ;;
+    config)
+      local subcommand=${2:-}
+      case "$subcommand" in
+        update)
+          exec /usr/local/bin/mihomo-config-update
+          ;;
+        backups)
+          show_config_backups
+          ;;
+        rollback)
+          config_rollback "${3:-}"
+          ;;
+        *)
+          usage >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    core)
+      local subcommand=${2:-}
+      case "$subcommand" in
+        update)
+          exec /usr/local/bin/mihomo-update
+          ;;
+        versions)
+          show_core_versions
+          ;;
+        rollback)
+          core_rollback "${3:-}"
+          ;;
+        *)
+          usage >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    restart)
+      restart_service
+      ;;
+    reload)
+      reload_service
+      ;;
+    logs)
+      shift || true
+      show_logs "${1:-50}"
+      ;;
+    follow)
+      follow_logs
+      ;;
+    timers)
+      run_timers
+      ;;
+    enable-auto)
+      enable_auto
+      ;;
+    disable-auto)
+      disable_auto
+      ;;
+    help|-h|--help|"")
+      usage
+      ;;
+    *)
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

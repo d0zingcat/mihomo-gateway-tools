@@ -1,0 +1,8 @@
+[Unit]
+Description=Validate and update mihomo config
+After=network-online.target clash.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mihomoctl config update

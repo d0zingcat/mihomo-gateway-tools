@@ -1,0 +1,11 @@
+[Unit]
+Description=Run mihomo binary update weekly
+
+[Timer]
+OnCalendar=Sat *-*-* 05:30:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=mihomo-update.service
+
+[Install]
+WantedBy=timers.target

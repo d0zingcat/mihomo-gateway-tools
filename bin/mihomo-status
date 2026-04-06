@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MIHOMO_DIR=${MIHOMO_DIR:-/opt/clash}
+MIHOMO_BINARY=${MIHOMO_BINARY:-$MIHOMO_DIR/mihomo}
+MIHOMO_CONFIG=${MIHOMO_CONFIG:-$MIHOMO_DIR/config.yaml}
+MIHOMO_SERVICE=${MIHOMO_SERVICE:-clash.service}
+
+if [[ -f /etc/default/mihomo-manager ]]; then
+  # shellcheck disable=SC1091
+  source /etc/default/mihomo-manager
+fi
+
+echo "binary: $MIHOMO_BINARY"
+"$MIHOMO_BINARY" -v | sed -n '1,2p'
+echo
+echo "service:"
+systemctl status "$MIHOMO_SERVICE" --no-pager -l | sed -n '1,12p'
+echo
+echo "timers:"
+systemctl list-timers --all | grep -E 'mihomo|clash' || true
+echo
+echo "config:"
+ls -lh "$MIHOMO_CONFIG"
+sha256sum "$MIHOMO_CONFIG"

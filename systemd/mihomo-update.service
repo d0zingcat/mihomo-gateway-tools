@@ -1,0 +1,8 @@
+[Unit]
+Description=Update mihomo binary safely
+After=network-online.target clash.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/mihomoctl core update

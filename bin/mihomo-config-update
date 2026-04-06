@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MIHOMO_DIR=${MIHOMO_DIR:-/opt/clash}
+MIHOMO_BINARY=${MIHOMO_BINARY:-$MIHOMO_DIR/mihomo}
+MIHOMO_CONFIG=${MIHOMO_CONFIG:-$MIHOMO_DIR/config.yaml}
+MIHOMO_CONFIG_URL=${MIHOMO_CONFIG_URL:-https://example.com/path/to/config.yaml}
+MIHOMO_PROXY=${MIHOMO_PROXY:-http://127.0.0.1:7890}
+MIHOMO_SERVICE=${MIHOMO_SERVICE:-clash.service}
+MIHOMO_BACKUP_DIR=${MIHOMO_BACKUP_DIR:-$MIHOMO_DIR/backups/config}
+
+if [[ -f /etc/default/mihomo-manager ]]; then
+  # shellcheck disable=SC1091
+  source /etc/default/mihomo-manager
+fi
+
+tmpdir=$(mktemp -d)
+cleanup() {
+  rm -rf "$tmpdir"
+}
+trap cleanup EXIT
+
+download_args=(--connect-timeout 10 --max-time 120 --retry 2 --retry-delay 2 -fsSL)
+if [[ -n "${MIHOMO_PROXY:-}" ]]; then
+  download_args+=(--proxy "$MIHOMO_PROXY")
+fi
+
+candidate="$tmpdir/config.yaml"
+curl "${download_args[@]}" "$MIHOMO_CONFIG_URL" -o "$candidate"
+
+"$MIHOMO_BINARY" -t -d "$MIHOMO_DIR" -f "$candidate" >/dev/null
+
+if [[ -f "$MIHOMO_CONFIG" ]] && cmp -s "$candidate" "$MIHOMO_CONFIG"; then
+  echo "config unchanged"
+  exit 0
+fi
+
+install -d -m 0755 "$MIHOMO_BACKUP_DIR"
+if [[ -f "$MIHOMO_CONFIG" ]]; then
+  cp "$MIHOMO_CONFIG" "$MIHOMO_BACKUP_DIR/config.$(date +%Y%m%d-%H%M%S).yaml"
+fi
+
+install -m 0644 "$candidate" "$MIHOMO_CONFIG"
+
+if systemctl reload "$MIHOMO_SERVICE"; then
+  echo "config reloaded"
+else
+  systemctl restart "$MIHOMO_SERVICE"
+  echo "config applied with restart"
+fi
+
+systemctl is-active --quiet "$MIHOMO_SERVICE"
