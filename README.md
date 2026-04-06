@@ -36,6 +36,8 @@ Copy this project to the target host, then run:
 sudo ./scripts/install.sh
 ```
 
+For a fuller deployment and upgrade guide, see [`DEPLOY.md`](DEPLOY.md).
+
 This installs:
 
 - `/usr/local/bin/mihomoctl`
